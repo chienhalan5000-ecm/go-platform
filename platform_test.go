@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -295,7 +296,7 @@ func TestStopFinishesTheRunningRequest(t *testing.T) {
 	if _, err := Serve(addr, mux); err == nil {
 		t.Error("a second server on the same address reports no error")
 	}
-	status := make(chan int)
+	status := make(chan int, 1)
 	go func() {
 		resp, err := http.Get("http://" + addr + "/slow")
 		if err != nil {
@@ -306,7 +307,11 @@ func TestStopFinishesTheRunningRequest(t *testing.T) {
 		resp.Body.Close()
 		status <- resp.StatusCode
 	}()
-	<-started
+	select {
+	case <-started:
+	case got := <-status:
+		t.Fatalf("the request ended with %d before the handler ran", got)
+	}
 	stop()
 	if got := <-status; got != 200 {
 		t.Errorf("the running request got %d, want 200", got)
@@ -358,6 +363,11 @@ func TestTracesMetricsAndLogsHaveTheService(t *testing.T) {
 	r.Header.Set("traceparent", "00-"+caller+"-b7ad6b7169203331-01")
 	w := httptest.NewRecorder()
 	middleware(mux).ServeHTTP(w, r)
+	counter, err := otel.Meter("test").Int64Counter("test.items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter.Add(t.Context(), 1)
 	flush()
 
 	if !strings.Contains(w.Body.String(), caller) {
@@ -368,6 +378,9 @@ func TestTracesMetricsAndLogsHaveTheService(t *testing.T) {
 	spans := received["/v1/traces"]
 	if !strings.Contains(spans, "GET /item/{id}") || !strings.Contains(spans, "platform-test") || strings.Contains(spans, canary) {
 		t.Errorf("the span must have the route and the service, not the path: %q", spans)
+	}
+	if metrics := received["/v1/metrics"]; !strings.Contains(metrics, "test.items") || !strings.Contains(metrics, "platform-test") {
+		t.Errorf("the metric or its service is missing: %q", metrics)
 	}
 	line, err := os.ReadFile(out.Name())
 	if err != nil {

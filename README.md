@@ -42,7 +42,7 @@ The repo is private, so `go` needs access. On a machine whose own SSH key can re
 ## Give a new service access
 
 CI and the PC read this repo with one deploy key that can only read, and only this repo. The PC has it in
-`/opt/ecm/secrets/go_platform_key`. The key never goes into a file on another machine, a log or an image.
+`/opt/ecm/secrets/go_platform_key`. The key never goes onto another disk, into a log or into an image.
 
 1. Store it in the repo of the service, for the runs of Actions and for those of Dependabot, which cannot see the first one:
 
