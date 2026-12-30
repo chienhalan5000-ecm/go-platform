@@ -46,12 +46,16 @@ CI and the PC read this repo with one deploy key that can only read, and only th
 
 1. Store it in the repo of the service, for the runs of Actions and for those of Dependabot, which cannot see the first one:
 
-       for app in actions dependabot; do
-         ssh root@100.73.139.102 cat /opt/ecm/secrets/go_platform_key |
-           gh secret set GO_PLATFORM_KEY --app $app --repo chienhalan5000-ecm/<service>
-       done
+       (
+         key=$(ssh -i ~/.ssh/vm_root root@100.73.139.102 cat /opt/ecm/secrets/go_platform_key) && [ -n "$key" ] || exit 1
+         for app in actions dependabot; do
+           printf '%s\n' "$key" | gh secret set GO_PLATFORM_KEY --app $app --repo chienhalan5000-ecm/<service>
+         done
+       )
 
-2. In the workflows of the service, `ci.yml` and `security.yml`, hand it to the shared workflow:
+   The key is read first, because `gh` stores an empty secret without an error when `ssh` fails.
+
+2. In the workflows of the service, `ci.yml` and `security.yml`, hand it to the shared workflow. `go.yml` takes it from `v1.3.0` on:
 
        secrets:
          go_platform_key: ${{ secrets.GO_PLATFORM_KEY }}
@@ -62,8 +66,9 @@ CI and the PC read this repo with one deploy key that can only read, and only th
 `gh secret set` drops the last line break of the key, and ssh then says `error in libcrypto`. The shared scan and `test/run.sh`
 put it back.
 
-**The key is known to somebody else:** delete it in the settings of this repo under "Deploy keys", make a new one on the PC, and
-repeat step 1 for every Go service.
+**The key is known to somebody else:** delete it in the settings of this repo under "Deploy keys". Make a new one on the PC, add its
+public half there without write access, and repeat step 1 for every Go service. The organisation has to allow deploy keys
+(its settings, "Member privileges"); it does since 2026-12-30.
 
 ## Test
 

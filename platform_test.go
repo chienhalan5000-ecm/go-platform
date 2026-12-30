@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,6 +156,30 @@ func TestErrorsOfPostgreSQL(t *testing.T) {
 	}
 }
 
+func TestCloseDoesNotWaitForABusyConnection(t *testing.T) {
+	settings(t)
+	cfg, err := LoadConfig(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, closeDB, err := OpenDatabase(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, err := db.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Release()
+	closed := make(chan struct{})
+	go func() { closeDB(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(closeTimeout + 5*time.Second):
+		t.Error("still waits, so the service would be killed instead of stopping")
+	}
+}
+
 func TestErrorTextHidesValuesThatPgxQuotes(t *testing.T) {
 	db := openDatabase(t)
 	var into uint64
@@ -249,9 +274,11 @@ func TestErrorsAreProblemsWithoutInternals(t *testing.T) {
 		"/list?page=2":     {200, ""},
 		"/list?colour=red": {422, `Unknown query parameter "colour".`},
 		"/list?page=%zz":   {400, "The query string is not valid."},
+		"/list?<script>=1": {422, `Unknown query parameter "<script>".`},
 	} {
 		w, got := ask(t, mux, "GET", path)
-		if w.Code != want.status || got.Detail != want.detail || strings.Contains(w.Body.String(), "internal detail") {
+		if w.Code != want.status || got.Detail != want.detail || strings.Contains(w.Body.String(), "internal detail") ||
+			strings.Contains(w.Body.String(), "<script>") {
 			t.Errorf("%s: %d %s", path, w.Code, w.Body)
 		}
 	}
@@ -260,6 +287,30 @@ func TestErrorsAreProblemsWithoutInternals(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "internal detail") {
 		t.Errorf("the log does not have the cause: %s", log)
+	}
+}
+
+func TestSlowQueryEndsAtTheTimeLimit(t *testing.T) {
+	db := openDatabase(t)
+	mux := http.NewServeMux()
+	Handle(mux, "GET /slow", func(_ http.ResponseWriter, r *http.Request) error {
+		_, err := db.Exec(r.Context(), "SELECT pg_sleep(8)")
+		return err
+	})
+	if w, _ := ask(t, mux, "GET", "/slow"); w.Code != 503 {
+		t.Errorf("%d %s, want 503 before the query ends", w.Code, w.Body)
+	}
+}
+
+func TestClientThatHangsUpIsNotAFailure(t *testing.T) {
+	log := captureLog(t)
+	mux := http.NewServeMux()
+	Handle(mux, "GET /item", func(_ http.ResponseWriter, r *http.Request) error { return r.Context().Err() })
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	middleware(mux).ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, "GET", "/item", nil))
+	if log.Len() > 0 {
+		t.Errorf("logged: %s", log)
 	}
 }
 
@@ -283,10 +334,12 @@ func TestPanicInAnHTTPHandlerIsAProblem(t *testing.T) {
 func TestStopFinishesTheRunningRequest(t *testing.T) {
 	const addr = "127.0.0.1:18080"
 	started := make(chan bool)
+	var finished atomic.Bool
 	mux := http.NewServeMux()
 	Handle(mux, "GET /slow", func(w http.ResponseWriter, _ *http.Request) error {
 		close(started)
 		time.Sleep(300 * time.Millisecond)
+		defer finished.Store(true)
 		return WriteJSON(w, 200, "done")
 	})
 	stop, err := Serve(addr, mux)
@@ -313,6 +366,9 @@ func TestStopFinishesTheRunningRequest(t *testing.T) {
 		t.Fatalf("the request ended with %d before the handler ran", got)
 	}
 	stop()
+	if !finished.Load() { // the process of a service ends here
+		t.Error("stop did not wait for the running request")
+	}
 	if got := <-status; got != 200 {
 		t.Errorf("the running request got %d, want 200", got)
 	}
@@ -352,6 +408,9 @@ func TestTracesMetricsAndLogsHaveTheService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The package variable stays with the first provider of the process, which go test -count=2 has already shut down.
+	defer func(first trace.Tracer) { tracer = first }(tracer)
+	tracer = otel.Tracer("ecm/platform")
 
 	mux := http.NewServeMux()
 	Handle(mux, "GET /item/{id}", func(w http.ResponseWriter, r *http.Request) error {
