@@ -1,0 +1,35 @@
+# A throwaway PostgreSQL and a Go container for the tests, on their own network. Started by test/run.sh.
+name: ecm-dev-go-platform-test
+
+services:
+  postgres:
+    image: postgres:18.7-alpine3.25@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    user: postgres
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust # no port is published
+    tmpfs: [/var/lib/postgresql]
+    mem_limit: 512m
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 2s
+      retries: 30
+
+  go:
+    image: golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50
+    user: "10001:10001"
+    command: [sleep, infinity]
+    init: true
+    working_dir: /src
+    environment:
+      TEST_DATABASE_URL: postgres://postgres@postgres:5432/postgres
+      HOME: /tmp
+      GOCACHE: /go/cache
+      GOFLAGS: -buildvcs=false
+      GOTOOLCHAIN: local
+    volumes:
+      - ..:/src:ro
+      - go:/go
+    mem_limit: 4g
+
+volumes:
+  go:
