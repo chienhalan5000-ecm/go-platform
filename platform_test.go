@@ -245,10 +245,12 @@ func TestErrorTextHidesValuesThatPgxQuotes(t *testing.T) {
 	}
 	// pgx sends its own text to the server, which returns it as an error of PostgreSQL.
 	_, copied := tx.CopyFrom(t.Context(), pgx.Identifier{"item"}, []string{"id"}, pgx.CopyFromRows([][]any{{canary + "x"}}))
+	_, missing := db.Exec(t.Context(), "SELECT * FROM missing")
 	var into uint64
 	for want, err := range map[string]error{
 		"pgx cannot encode": copied,
 		"encode":            db.QueryRow(t.Context(), "SELECT $1::int", []string{canary}).Scan(&into),
+		"42P01":             fmt.Errorf("failed to encode the page: %w", missing), // only the words are those of pgx
 		"column 0":          db.QueryRow(t.Context(), "SELECT -"+canary+"::numeric").Scan(&into),
 	} {
 		if err == nil {

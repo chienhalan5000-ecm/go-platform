@@ -49,21 +49,24 @@ func OpenDatabase(cfg *Config) (db *pgxpool.Pool, closeDB func(), err error) {
 // return one that quotes a value, for example of encoding/json or time.Parse, or its own with the input in it. The same
 // goes for the source of a CopyFrom: the server returns the text of its error, whatever the type was.
 func ErrorText(err error) string {
+	const cannotEncode = "pgx cannot encode a value for its PostgreSQL type"
 	var pg *pgconn.PgError
 	var scan pgx.ScanArgError
 	var number *strconv.NumError
 	var address *url.Error
 	switch text := err.Error(); {
-	// Before PostgreSQL: in a COPY, pgx sends this text to the server, which returns it as its own error.
-	case strings.Contains(text, "unable to encode"), strings.Contains(text, "failed to encode"):
-		return "pgx cannot encode a value for its PostgreSQL type"
 	case errors.As(err, &pg):
 		if strings.HasPrefix(pg.Code, "22") || strings.HasPrefix(pg.Code, "P0") {
 			return fmt.Sprintf("PostgreSQL refused a value (SQLSTATE %s)", pg.Code)
 		}
+		if strings.Contains(pg.Message, "unable to encode") { // in a COPY pgx sends its text to the server, which returns it
+			return cannotEncode
+		}
 		return pg.Error()
 	case errors.As(err, &scan):
 		return fmt.Sprintf("column %d (%s) does not fit its Go variable", scan.ColumnIndex, scan.FieldName)
+	case strings.Contains(text, "unable to encode"), strings.Contains(text, "failed to encode"): // pgx has no type for it
+		return cannotEncode
 	case errors.As(err, &address):
 		if address.Op == "parse" { // the error inside quotes a part of the URL
 			return "a URL is not valid"
@@ -84,7 +87,8 @@ func isUnavailable(err error) bool {
 		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// isBadURL is true for an error of url.Parse. Its type is a net.Error, like that of the HTTP client.
+// isBadURL is true for an error of url.Parse. Its type is a net.Error, like that of the HTTP client. A URL without a scheme or
+// a host is not recognised: url.Parse takes it, and the HTTP client has no type for that error.
 func isBadURL(err error) bool {
 	var address *url.Error
 	return errors.As(err, &address) && (address.Op == "parse" || isBadURL(address.Err))

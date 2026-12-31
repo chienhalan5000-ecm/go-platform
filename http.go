@@ -206,7 +206,8 @@ func middleware(mux *http.ServeMux) http.Handler {
 	})
 }
 
-// response remembers the status of the answer. A 1xx only comes before it.
+// response remembers the status of the answer. A 1xx comes before it and does not count. The exception would be 101, which
+// ends the answer; no service sends it.
 type response struct {
 	http.ResponseWriter
 	status int
