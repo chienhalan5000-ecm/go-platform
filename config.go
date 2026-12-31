@@ -92,9 +92,9 @@ func LoadConfig(kafka bool) (*Config, error) {
 			Username: required("KAFKA_USERNAME"),
 			Password: secret("KAFKA_PASSWORD_FILE"),
 		}
-		for _, broker := range cfg.Kafka.Brokers {
+		for i, broker := range cfg.Kafka.Brokers {
 			if _, _, err := net.SplitHostPort(broker); broker != "" && err != nil {
-				wrong("KAFKA_BROKERS", "%q is not host:port", broker)
+				wrong("KAFKA_BROKERS", "address %d in the list is not host:port", i+1) // it could have a password
 			}
 		}
 	}
