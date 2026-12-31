@@ -6,12 +6,19 @@ ADR 0024 in `infra/docs/adr`.
 | File | What a service gets |
 |---|---|
 | `config.go` | `LoadConfig`: environment variables and secret files, every problem in one message, no secret in it |
-| `http.go` | `Serve`, `Handle`, `Query`, `WriteJSON`: time limits, one error format (RFC 9457), a span per request. `HandleHealth`: `/healthz` and `/readyz` |
-| `postgres.go` | `OpenDatabase`. `ErrorText`: an error without the values in it. `BlamesData`: whether the data or the database is the cause |
+| `http.go` | `Serve`, `Handle`, `Query`, `WriteJSON`: time limits, one error format (RFC 9457), a span per request, a log line for every 401 and 403. `HandleHealth`: `/healthz` and `/readyz` |
+| `postgres.go` | `OpenDatabase`. `ErrorText`: the text of an error for the log, see below. `BlamesData`: whether the data or the database is the cause |
 | `telemetry.go` | `StartTelemetry`: logs as JSON with `trace_id`, traces and metrics over OTLP |
 
 The Kafka consumer is not here, because not every service consumes events (ADR 0026). `search` is the example of a service that
 uses this module.
+
+## Values in errors
+
+A handler returns its error, and the log gets `ErrorText` of it. Hidden are the values in errors of PostgreSQL and pgx, of `strconv`,
+and of `net/url` and the HTTP client, together with the text wrapped around them. **Every other error goes to the log as it is.** So
+a handler must not return another one that quotes user data, for example of `encoding/json` or `time.Parse`, or its own with the input in
+it: return a `Problem`, or an error that names the field only.
 
 ## Take a new version in a service
 

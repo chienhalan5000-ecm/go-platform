@@ -27,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -250,8 +251,8 @@ func TestErrorTextHidesValuesOfStrconvAndURLs(t *testing.T) {
 	_, number := strconv.Atoi(canary + "x")
 	_, tooBig := strconv.ParseInt(canary, 10, 8)
 	_, request := http.Get("http://127.0.0.1:1/?phone=" + canary) // nothing listens there
-	_, port := url.Parse("http://host:" + canary + "x/")
-	_, escape := url.Parse("http://host/%" + canary[1:] + "%zz" + canary)
+	parse := func(s string) error { _, err := url.Parse(s); return err }
+	port, escape := parse("http://host:"+canary+"x/"), parse("http://host/"+canary+"%zz")
 	for name, c := range map[string]struct {
 		err  error
 		want string
@@ -334,8 +335,9 @@ func TestReadinessEndsAtTheTimeLimit(t *testing.T) {
 			return nil
 		}
 	})
-	if w, _ := ask(t, mux, "GET", "/readyz"); w.Code != 503 || !strings.Contains(log.String(), "not ready") {
-		t.Errorf("%d %s, want 503 before the check ends; log: %s", w.Code, w.Body, log)
+	w, _ := ask(t, mux, "GET", "/readyz")
+	if w.Code != 503 || !strings.Contains(log.String(), "not ready") || strings.Count(log.String(), "\n") != 1 {
+		t.Errorf("%d %s, want 503 before the check ends and one line in the log: %s", w.Code, w.Body, log)
 	}
 }
 
@@ -562,7 +564,8 @@ func TestSpanOfAFailedRequestIsAnError(t *testing.T) {
 	captureLog(t)
 	spans := tracetest.NewSpanRecorder()
 	defer func(before trace.Tracer) { tracer = before }(tracer)
-	tracer = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)).Tracer("test")
+	tracer = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans),
+		sdktrace.WithResource(resource.Empty())).Tracer("test") // resource.Default would keep the environment of this test
 	mux := http.NewServeMux()
 	Handle(mux, "GET /done", func(w http.ResponseWriter, _ *http.Request) error { return WriteJSON(w, 200, "done") })
 	Handle(mux, "GET /denied", func(http.ResponseWriter, *http.Request) error { return Problem{Status: 403} })
