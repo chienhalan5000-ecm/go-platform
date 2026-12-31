@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,11 +38,19 @@ func OpenDatabase(cfg *Config) (db *pgxpool.Pool, closeDB func(), err error) {
 	}, err
 }
 
-// ErrorText is what logs and dead letters may say about err. Values never go there. PostgreSQL quotes them in errors of
-// class 22, a RAISE in a trigger (P0) can, and pgx does when a value does not fit the type on the other side.
+// ErrorText is what logs and dead letters may say about err. It hides the values that these errors quote:
+//   - PostgreSQL in class 22 and in a RAISE of a trigger (P0), and pgx when a value does not fit the type on the other side
+//   - strconv, which quotes its input
+//   - *url.Error, from url.Parse and the HTTP client, which quotes the URL. Its reason stays, and that can have the host,
+//     the scheme, the method, the name of a header, or a broken Location that the other server sent
+//
+// Text that is wrapped around one of them is dropped too. Every other error is returned as it is, so a handler must not
+// return one that quotes a value, for example of encoding/json or time.Parse, or its own with the input in it.
 func ErrorText(err error) string {
 	var pg *pgconn.PgError
 	var scan pgx.ScanArgError
+	var number *strconv.NumError
+	var address *url.Error
 	switch text := err.Error(); {
 	case errors.As(err, &pg):
 		if strings.HasPrefix(pg.Code, "22") || strings.HasPrefix(pg.Code, "P0") {
@@ -51,6 +61,13 @@ func ErrorText(err error) string {
 		return fmt.Sprintf("column %d (%s) does not fit its Go variable", scan.ColumnIndex, scan.FieldName)
 	case strings.Contains(text, "unable to encode"), strings.Contains(text, "failed to encode"): // pgx has no type for it
 		return "pgx cannot encode a value for its PostgreSQL type"
+	case errors.As(err, &address):
+		if address.Op == "parse" { // the error inside quotes a part of the URL
+			return "a URL is not valid"
+		}
+		return ErrorText(address.Err)
+	case errors.As(err, &number):
+		return number.Err.Error()
 	default:
 		return text
 	}

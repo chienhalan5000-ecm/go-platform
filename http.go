@@ -100,7 +100,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	default:
 		p.Status = http.StatusInternalServerError
 	}
-	if p.Status >= 500 && !strings.HasSuffix(r.Pattern, "/readyz") { // which has its own message
+	if p.Status >= 500 && !(p.Status == 503 && strings.HasSuffix(r.Pattern, "/readyz")) { // which has its own message
 		slog.ErrorContext(r.Context(), "request failed", "route", r.Pattern, "status", p.Status, "error", ErrorText(err))
 	}
 	if sent, ok := w.(*response); ok && sent.status != 0 {
@@ -153,13 +153,20 @@ func Serve(addr string, mux *http.ServeMux) (stop func(), err error) {
 	}, nil
 }
 
-// middleware gives every request a time limit and a span, and turns panics and the plain text errors of the mux into
-// problems. The span has the route, never the path, the query or the address of the client.
+// middleware gives every request a time limit and a span, turns panics and the plain text errors of the mux into problems,
+// and logs who was denied. Span and log have the route, never the path, the query or the address of the client.
 func middleware(mux *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, pattern := mux.Handler(r)
+		resp := &response{ResponseWriter: w}
+		answerPanic := func() {
+			if v := recover(); v != nil {
+				writeError(resp, r, fmt.Errorf("panic: %T\n%s", v, debug.Stack()))
+			}
+		}
 		if pattern == "GET /healthz" || pattern == "GET /readyz" { // several per minute, nobody wants their traces
-			mux.ServeHTTP(w, r)
+			defer answerPanic()
+			mux.ServeHTTP(resp, r)
 			return
 		}
 		name, attrs := r.Method, []attribute.KeyValue{attribute.String("http.request.method", r.Method)}
@@ -172,10 +179,9 @@ func middleware(mux *http.ServeMux) http.Handler {
 		ctx, span := tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attrs...))
 		defer span.End()
 		r = r.WithContext(ctx)
-		resp := &response{ResponseWriter: w}
 		defer func() {
-			if v := recover(); v != nil {
-				writeError(resp, r, fmt.Errorf("panic: %T\n%s", v, debug.Stack()))
+			if resp.status == http.StatusUnauthorized || resp.status == http.StatusForbidden {
+				slog.WarnContext(ctx, "request denied", "route", pattern, "status", resp.status)
 			}
 			if resp.status != 0 {
 				span.SetAttributes(attribute.Int("http.response.status_code", resp.status))
@@ -184,11 +190,14 @@ func middleware(mux *http.ServeMux) http.Handler {
 				span.SetStatus(codes.Error, "")
 			}
 		}()
+		defer answerPanic()
 		if pattern == "" {
 			refused := &response{ResponseWriter: discard{http.Header{}}}
 			mux.ServeHTTP(refused, r)
-			if allow := refused.Header().Get("Allow"); allow != "" {
-				w.Header().Set("Allow", allow)
+			for _, name := range []string{"Allow", "Location"} { // of a 405 and of a redirect to the clean path
+				if value := refused.Header().Get(name); value != "" {
+					w.Header().Set(name, value)
+				}
 			}
 			writeError(resp, r, Problem{Status: refused.status})
 			return
