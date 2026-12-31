@@ -31,7 +31,7 @@ type KafkaConfig struct {
 }
 
 // LoadConfig reads the environment and reports everything that is wrong at once. No message contains a value from a
-// secret file.
+// secret file, nor what stands in place of its path, because that can be the secret itself.
 func LoadConfig(kafka bool) (*Config, error) {
 	var problems []error
 	wrong := func(name, format string, args ...any) {
@@ -51,7 +51,7 @@ func LoadConfig(kafka bool) (*Config, error) {
 		}
 		content, err := os.ReadFile(path)
 		if err != nil {
-			wrong(name, "%w", err)
+			wrong(name, "cannot read the file: %w", errors.Unwrap(err)) // err has the path
 			return ""
 		}
 		value := strings.TrimSpace(string(content))
