@@ -5,12 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +25,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -111,6 +120,24 @@ func TestLoadConfigNamesEveryProblemAndNoSecret(t *testing.T) {
 	}
 }
 
+// Somebody puts the secret itself where the path of its file belongs.
+func TestLoadConfigDoesNotQuoteASecretInThePlaceOfAPath(t *testing.T) {
+	settings(t, "DATABASE_URL_FILE", "postgres://app:"+canary+"@host/db", "KAFKA_BROKERS", "a:1", "KAFKA_USERNAME", "test",
+		"KAFKA_PASSWORD_FILE", strings.Repeat(canary, 500)) // longer than a path can be
+	_, err := LoadConfig(true)
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if strings.Contains(err.Error(), canary) {
+		t.Errorf("quotes a secret: %v", err)
+	}
+	for _, want := range []string{"DATABASE_URL_FILE: ", "no such file or directory", "KAFKA_PASSWORD_FILE: ", "file name too long"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%q is missing: %v", want, err)
+		}
+	}
+}
+
 // ---- PostgreSQL ----
 
 // Every error comes from a real server. Those that the data causes do not go away when the same data is tried again.
@@ -180,6 +207,21 @@ func TestCloseDoesNotWaitForABusyConnection(t *testing.T) {
 	}
 }
 
+// The server takes the connection and never answers.
+func TestConnectingEndsAtTheTimeLimit(t *testing.T) {
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	db := openDatabase(t, "DATABASE_URL_FILE", file(t, "postgres://app@"+silent.Addr().String()+"/db?sslmode=disable"))
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	if err := db.Ping(ctx); err == nil || ctx.Err() != nil {
+		t.Errorf("ping: %v, and only the caller's limit ended it: %v", err, ctx.Err())
+	}
+}
+
 func TestErrorTextHidesValuesThatPgxQuotes(t *testing.T) {
 	db := openDatabase(t)
 	var into uint64
@@ -200,6 +242,36 @@ func TestErrorTextHidesRefusedValues(t *testing.T) {
 	refused := &pgconn.PgError{Code: "22P02", Message: `invalid input syntax for type integer: "0901234567"`}
 	if got := ErrorText(errors.Join(refused)); strings.Contains(got, "0901234567") || !strings.Contains(got, "22P02") {
 		t.Error(got)
+	}
+}
+
+// Every error comes from the function that a handler would call.
+func TestErrorTextHidesValuesOfStrconvAndURLs(t *testing.T) {
+	_, number := strconv.Atoi(canary + "x")
+	_, tooBig := strconv.ParseInt(canary, 10, 8)
+	_, request := http.Get("http://127.0.0.1:1/?phone=" + canary) // nothing listens there
+	_, port := url.Parse("http://host:" + canary + "x/")
+	_, escape := url.Parse("http://host/%" + canary[1:] + "%zz" + canary)
+	for name, c := range map[string]struct {
+		err  error
+		want string
+	}{
+		"not a number":       {number, "invalid syntax"},
+		"too big":            {tooBig, "out of range"},
+		"wrapped":            {fmt.Errorf("page %s: %w", canary, number), "invalid syntax"},
+		"HTTP client":        {request, "connection refused"},
+		"number in a URL":    {&url.Error{Op: "Get", URL: "http://host/" + canary, Err: number}, "invalid syntax"},
+		"port of a URL":      {port, "URL"},
+		"escape in a URL":    {escape, "URL"},
+		"URL in a request":   {&url.Error{Op: "Get", URL: canary, Err: port}, "URL"},
+		"refused PostgreSQL": {&url.Error{Op: "Get", URL: canary, Err: &pgconn.PgError{Code: "22P02", Message: canary}}, "22P02"},
+	} {
+		if c.err == nil {
+			t.Fatalf("%s: no error", name)
+		}
+		if text := ErrorText(c.err); strings.Contains(text, canary) || strings.Contains(text, "zz") || !strings.Contains(text, c.want) {
+			t.Errorf("%s: ErrorText = %q, want one with %q", name, text, c.want)
+		}
 	}
 }
 
@@ -247,6 +319,23 @@ func TestReadinessFollowsTheDatabase(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "not ready") {
 		t.Errorf("the log does not say why: %s", log)
+	}
+}
+
+// The request limit does not cover /readyz, so this is its only one.
+func TestReadinessEndsAtTheTimeLimit(t *testing.T) {
+	log := captureLog(t)
+	mux := http.NewServeMux()
+	HandleHealth(mux, func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(4 * time.Second):
+			return nil
+		}
+	})
+	if w, _ := ask(t, mux, "GET", "/readyz"); w.Code != 503 || !strings.Contains(log.String(), "not ready") {
+		t.Errorf("%d %s, want 503 before the check ends; log: %s", w.Code, w.Body, log)
 	}
 }
 
@@ -331,6 +420,96 @@ func TestPanicInAnHTTPHandlerIsAProblem(t *testing.T) {
 	}
 }
 
+func TestPanicInAHealthRouteIsAProblem(t *testing.T) {
+	for _, path := range []string{"/readyz", "/healthz"} {
+		log := captureLog(t)
+		mux := http.NewServeMux()
+		if path == "/readyz" {
+			HandleHealth(mux, func(context.Context) error { panic(canary) })
+		} else { // ours cannot panic, a service can register its own
+			Handle(mux, "GET /healthz", func(http.ResponseWriter, *http.Request) error { panic(canary) })
+		}
+		w, _ := ask(t, mux, "GET", path)
+		if w.Code != 500 || strings.Contains(w.Body.String(), canary) {
+			t.Errorf("%s: %d %s", path, w.Code, w.Body)
+		}
+		if !strings.Contains(log.String(), "panic: string") || strings.Contains(log.String(), canary) {
+			t.Errorf("%s: the log must have the type of the panic and not its value: %s", path, log)
+		}
+	}
+}
+
+// 401 and 403 are written down, whichever way the handler answers. Other refusals are not: every typing error would be a line.
+func TestDeniedRequestsAreLogged(t *testing.T) {
+	mux := http.NewServeMux()
+	for _, status := range []int{401, 403, 404, 422} {
+		Handle(mux, fmt.Sprintf("GET /problem%d/{id}", status), func(http.ResponseWriter, *http.Request) error {
+			return Problem{status, "Not for " + canary + "."}
+		})
+		Handle(mux, fmt.Sprintf("GET /written%d/{id}", status), func(w http.ResponseWriter, _ *http.Request) error {
+			return WriteJSON(w, status, "Not for "+canary+".")
+		})
+	}
+	for _, way := range []string{"problem", "written"} {
+		for status, logged := range map[int]bool{401: true, 403: true, 404: false, 422: false} {
+			log := captureLog(t)
+			w := httptest.NewRecorder()
+			middleware(mux).ServeHTTP(w, httptest.NewRequest("GET", fmt.Sprintf("/%s%d/%s?q=%s", way, status, canary, canary), nil))
+			if w.Code != status {
+				t.Errorf("%s: %d, want %d", way, w.Code, status)
+			}
+			if !logged {
+				if log.Len() > 0 {
+					t.Errorf("%s %d is logged: %s", way, status, log)
+				}
+				continue
+			}
+			var line struct {
+				Level, Route string
+				Status       int
+			}
+			if err := json.Unmarshal(log.Bytes(), &line); err != nil || line.Level != "WARN" || line.Status != status ||
+				line.Route != fmt.Sprintf("GET /%s%d/{id}", way, status) || strings.Contains(log.String(), canary) {
+				t.Errorf("%s %d: want one WARN with route and status, without the detail and the path: %v %s", way, status, err, log)
+			}
+		}
+	}
+}
+
+func TestRedirectKeepsItsTarget(t *testing.T) {
+	mux := http.NewServeMux()
+	Handle(mux, "GET /item/{id}", func(w http.ResponseWriter, r *http.Request) error { return WriteJSON(w, 200, r.PathValue("id")) })
+	for path, want := range map[string]struct {
+		target string
+		status int
+	}{
+		"/a//nothing?page=2": {"/a/nothing?page=2", 404}, // no route matches the clean path either
+		"//item/7":           {"/item/7", 200},
+	} {
+		w, _ := ask(t, mux, "GET", path)
+		if got := w.Header().Get("Location"); w.Code != 307 || got != want.target {
+			t.Fatalf("%s: %d to %q, want 307 to %q", path, w.Code, got, want.target)
+		}
+		if w, _ := ask(t, mux, "GET", want.target); w.Code != want.status {
+			t.Errorf("%s: %d, want %d", want.target, w.Code, want.status)
+		}
+	}
+}
+
+func TestErrorAfterTheAnswerAddsNothingToIt(t *testing.T) {
+	log := captureLog(t)
+	mux := http.NewServeMux()
+	Handle(mux, "GET /item", func(w http.ResponseWriter, _ *http.Request) error {
+		return errors.Join(WriteJSON(w, 200, "done"), errors.New("too late"))
+	})
+	if w, _ := ask(t, mux, "GET", "/item"); w.Code != 200 || w.Body.String() != `"done"` {
+		t.Errorf("%d %s, want the first answer only", w.Code, w.Body)
+	}
+	if !strings.Contains(log.String(), "too late") {
+		t.Errorf("the log does not have the cause: %s", log)
+	}
+}
+
 func TestStopFinishesTheRunningRequest(t *testing.T) {
 	const addr = "127.0.0.1:18080"
 	started := make(chan bool)
@@ -378,6 +557,34 @@ func TestStopFinishesTheRunningRequest(t *testing.T) {
 }
 
 // ---- telemetry ----
+
+func TestSpanOfAFailedRequestIsAnError(t *testing.T) {
+	captureLog(t)
+	spans := tracetest.NewSpanRecorder()
+	defer func(before trace.Tracer) { tracer = before }(tracer)
+	tracer = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)).Tracer("test")
+	mux := http.NewServeMux()
+	Handle(mux, "GET /done", func(w http.ResponseWriter, _ *http.Request) error { return WriteJSON(w, 200, "done") })
+	Handle(mux, "GET /denied", func(http.ResponseWriter, *http.Request) error { return Problem{Status: 403} })
+	Handle(mux, "GET /broken", func(http.ResponseWriter, *http.Request) error { return errors.New("broken") })
+	Handle(mux, "GET /panic", func(http.ResponseWriter, *http.Request) error { panic("broken") })
+	want := []struct {
+		path   string
+		status int
+		code   codes.Code
+	}{{"/done", 200, codes.Unset}, {"/denied", 403, codes.Unset}, {"/broken", 500, codes.Error}, {"/panic", 500, codes.Error}}
+	for i, c := range want {
+		ask(t, mux, "GET", c.path)
+		ended := spans.Ended()
+		if len(ended) != i+1 {
+			t.Fatalf("%s: %d spans, want %d", c.path, len(ended), i+1)
+		}
+		status := attribute.Int("http.response.status_code", c.status)
+		if span := ended[i]; span.Status().Code != c.code || !slices.Contains(span.Attributes(), status) {
+			t.Errorf("%s: %v %v, want %v and %v", c.path, span.Status(), span.Attributes(), c.code, status)
+		}
+	}
+}
 
 func TestTracesMetricsAndLogsHaveTheService(t *testing.T) {
 	var mu sync.Mutex
