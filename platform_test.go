@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
@@ -139,6 +140,15 @@ func TestLoadConfigDoesNotQuoteASecretInThePlaceOfAPath(t *testing.T) {
 	}
 }
 
+// Somebody puts the password into the address of a broker.
+func TestLoadConfigNamesTheWrongBrokerByItsPlace(t *testing.T) {
+	settings(t, "KAFKA_BROKERS", "a:1,test:"+canary+"@kafka:9092,b:2", "KAFKA_USERNAME", "test", "KAFKA_PASSWORD_FILE", file(t, "x"))
+	_, err := LoadConfig(true)
+	if err == nil || strings.Contains(err.Error(), canary) || !strings.Contains(err.Error(), "KAFKA_BROKERS: address 2 ") {
+		t.Errorf("want the place of the wrong address and not its value: %v", err)
+	}
+}
+
 // ---- PostgreSQL ----
 
 // Every error comes from a real server. Those that the data causes do not go away when the same data is tried again.
@@ -225,10 +235,21 @@ func TestConnectingEndsAtTheTimeLimit(t *testing.T) {
 
 func TestErrorTextHidesValuesThatPgxQuotes(t *testing.T) {
 	db := openDatabase(t)
+	tx, err := db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(t.Context(), "CREATE TEMP TABLE item (id int) ON COMMIT DROP"); err != nil {
+		t.Fatal(err)
+	}
+	// pgx sends its own text to the server, which returns it as an error of PostgreSQL.
+	_, copied := tx.CopyFrom(t.Context(), pgx.Identifier{"item"}, []string{"id"}, pgx.CopyFromRows([][]any{{canary + "x"}}))
 	var into uint64
 	for want, err := range map[string]error{
-		"encode":   db.QueryRow(t.Context(), "SELECT $1::int", []string{canary}).Scan(&into),
-		"column 0": db.QueryRow(t.Context(), "SELECT -"+canary+"::numeric").Scan(&into),
+		"pgx cannot encode": copied,
+		"encode":            db.QueryRow(t.Context(), "SELECT $1::int", []string{canary}).Scan(&into),
+		"column 0":          db.QueryRow(t.Context(), "SELECT -"+canary+"::numeric").Scan(&into),
 	} {
 		if err == nil {
 			t.Fatalf("%s: no error", want)
@@ -347,6 +368,15 @@ func TestErrorsAreProblemsWithoutInternals(t *testing.T) {
 	Handle(mux, "GET /refused", func(http.ResponseWriter, *http.Request) error { return Problem{422, "The id is not a UUID."} })
 	Handle(mux, "GET /broken", func(http.ResponseWriter, *http.Request) error { return errors.New("internal detail") })
 	Handle(mux, "GET /away", func(http.ResponseWriter, *http.Request) error { return errors.Join(ErrUnavailable) })
+	parse := func() error { _, err := url.Parse("http://host:port/"); return err }
+	Handle(mux, "GET /bad-url", func(http.ResponseWriter, *http.Request) error { return fmt.Errorf("shop: %w", parse()) })
+	Handle(mux, "GET /bad-url-inside", func(http.ResponseWriter, *http.Request) error {
+		return &url.Error{Op: "Get", URL: "http://host/", Err: parse()}
+	})
+	Handle(mux, "GET /no-answer", func(http.ResponseWriter, *http.Request) error {
+		_, err := http.Get("http://127.0.0.1:1/") // nothing listens there
+		return err
+	})
 	Handle(mux, "GET /list", func(w http.ResponseWriter, r *http.Request) error {
 		values, err := Query(r, "page")
 		if err != nil {
@@ -361,6 +391,9 @@ func TestErrorsAreProblemsWithoutInternals(t *testing.T) {
 		"/refused":         {422, "The id is not a UUID."},
 		"/broken":          {500, ""},
 		"/away":            {503, "Try again later."},
+		"/bad-url":         {500, ""}, // trying again does not repair it
+		"/bad-url-inside":  {500, ""},
+		"/no-answer":       {503, "Try again later."},
 		"/nothing":         {404, ""},
 		"/list?page=2":     {200, ""},
 		"/list?colour=red": {422, `Unknown query parameter "colour".`},
@@ -485,6 +518,31 @@ func TestDeniedRequestsAreLogged(t *testing.T) {
 				t.Errorf("%s %d: want one WARN with route and status, without the detail and the path: %v %s", way, status, err, log)
 			}
 		}
+	}
+}
+
+// A 1xx is not the answer yet. The recorder of httptest takes it for one, so this needs a real server.
+func TestDenialAfterAnInformationalAnswer(t *testing.T) {
+	log := captureLog(t)
+	mux := http.NewServeMux()
+	Handle(mux, "GET /item", func(w http.ResponseWriter, _ *http.Request) error {
+		w.WriteHeader(http.StatusEarlyHints)
+		return Problem{Status: http.StatusForbidden}
+	})
+	server := httptest.NewServer(middleware(mux))
+	defer server.Close()
+	resp, err := http.Get(server.URL + "/item")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got answer
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil || resp.StatusCode != 403 || got.Status != 403 {
+		t.Errorf("%d %+v %v, want a problem with 403", resp.StatusCode, got, err)
+	}
+	server.Close() // waits for the handler, which logs after the answer
+	if strings.Count(log.String(), "request denied") != 1 {
+		t.Errorf("want one line for the denial: %s", log)
 	}
 }
 
