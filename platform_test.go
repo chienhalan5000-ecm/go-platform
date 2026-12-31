@@ -439,6 +439,16 @@ func TestPanicInAHealthRouteIsAProblem(t *testing.T) {
 			t.Errorf("%s: the log must have the type of the panic and not its value: %s", path, log)
 		}
 	}
+
+	log := captureLog(t)
+	mux := http.NewServeMux()
+	Handle(mux, "GET /healthz", func(w http.ResponseWriter, _ *http.Request) error {
+		WriteJSON(w, 200, "ok")
+		panic(canary)
+	})
+	if w, _ := ask(t, mux, "GET", "/healthz"); w.Body.String() != `"ok"` || !strings.Contains(log.String(), "panic: string") {
+		t.Errorf("after the answer: %s, want the first answer only and a log line: %s", w.Body, log)
+	}
 }
 
 // 401 and 403 are written down, whichever way the handler answers. Other refusals are not: every typing error would be a line.

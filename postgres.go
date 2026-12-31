@@ -41,7 +41,8 @@ func OpenDatabase(cfg *Config) (db *pgxpool.Pool, closeDB func(), err error) {
 // ErrorText is what logs and dead letters may say about err. It hides the values that these errors quote:
 //   - PostgreSQL in class 22 and in a RAISE of a trigger (P0), and pgx when a value does not fit the type on the other side
 //   - strconv, which quotes its input
-//   - net/url and the HTTP client, which quote the URL (a broken Location that the other server sent stays)
+//   - *url.Error, from url.Parse and the HTTP client, which quotes the URL. Its reason stays, and that can have the host,
+//     the scheme, the method, the name of a header, or a broken Location that the other server sent
 //
 // Text that is wrapped around one of them is dropped too. Every other error is returned as it is, so a handler must not
 // return one that quotes a value, for example of encoding/json or time.Parse, or its own with the input in it.

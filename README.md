@@ -6,7 +6,7 @@ ADR 0024 in `infra/docs/adr`.
 | File | What a service gets |
 |---|---|
 | `config.go` | `LoadConfig`: environment variables and secret files, every problem in one message, no secret in it |
-| `http.go` | `Serve`, `Handle`, `Query`, `WriteJSON`: time limits, one error format (RFC 9457), a span per request, a log line for every 401 and 403. `HandleHealth`: `/healthz` and `/readyz` |
+| `http.go` | `Serve`, `Handle`, `Query`, `WriteJSON`: time limits, one error format (RFC 9457), a span per request, a log line for every 401 and 403 except those of the health routes. `HandleHealth`: `/healthz` and `/readyz` |
 | `postgres.go` | `OpenDatabase`. `ErrorText`: the text of an error for the log, see below. `BlamesData`: whether the data or the database is the cause |
 | `telemetry.go` | `StartTelemetry`: logs as JSON with `trace_id`, traces and metrics over OTLP |
 
@@ -15,10 +15,19 @@ uses this module.
 
 ## Values in errors
 
-A handler returns its error, and the log gets `ErrorText` of it. Hidden are the values in errors of PostgreSQL and pgx, of `strconv`,
-and of `net/url` and the HTTP client, together with the text wrapped around them. **Every other error goes to the log as it is.** So
-a handler must not return another one that quotes user data, for example of `encoding/json` or `time.Parse`, or its own with the input in
-it: return a `Problem`, or an error that names the field only.
+A handler returns its error, and the log gets `ErrorText` of it:
+
+| Error of | The log gets |
+|---|---|
+| PostgreSQL and pgx | the text, without the values they quote |
+| `strconv` | the reason only, for example "invalid syntax" |
+| `url.Parse` | "a URL is not valid" |
+| the HTTP client (`*url.Error`) | the reason without the URL. It can have the host, the scheme, the method, the name of a header, or a broken `Location` that the other server sent, so keep user data out of these |
+| **anything else** | **the whole text** |
+
+Text that is wrapped around one of the first four is dropped. A handler must not return another error that quotes user data, for
+example of `encoding/json`, `time.Parse` or `url.ParseQuery`, or its own with the input in it: return a `Problem`, or an error that names the
+field only.
 
 ## Take a new version in a service
 
