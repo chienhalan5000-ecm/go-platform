@@ -368,10 +368,11 @@ func TestErrorsAreProblemsWithoutInternals(t *testing.T) {
 	Handle(mux, "GET /refused", func(http.ResponseWriter, *http.Request) error { return Problem{422, "The id is not a UUID."} })
 	Handle(mux, "GET /broken", func(http.ResponseWriter, *http.Request) error { return errors.New("internal detail") })
 	Handle(mux, "GET /away", func(http.ResponseWriter, *http.Request) error { return errors.Join(ErrUnavailable) })
-	parse := func() error { _, err := url.Parse("http://host:port/"); return err }
-	Handle(mux, "GET /bad-url", func(http.ResponseWriter, *http.Request) error { return fmt.Errorf("shop: %w", parse()) })
+	parse := func(s string) error { _, err := url.Parse(s); return err }
+	badURL := parse("http://host:" + canary + "x/")
+	Handle(mux, "GET /bad-url", func(http.ResponseWriter, *http.Request) error { return fmt.Errorf("shop: %w", badURL) })
 	Handle(mux, "GET /bad-url-inside", func(http.ResponseWriter, *http.Request) error {
-		return &url.Error{Op: "Get", URL: "http://host/", Err: parse()}
+		return &url.Error{Op: "Get", URL: "http://host/", Err: badURL}
 	})
 	Handle(mux, "GET /no-answer", func(http.ResponseWriter, *http.Request) error {
 		_, err := http.Get("http://127.0.0.1:1/") // nothing listens there
