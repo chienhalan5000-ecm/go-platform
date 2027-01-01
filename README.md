@@ -36,10 +36,7 @@ field only. The same goes for the source of a `CopyFrom`: PostgreSQL returns the
 This changes `go.mod` and `go.sum`, nothing else. Each service does it in its own pull request; one that turns red stays on its
 old version. Which version a service has: `grep go-platform go.mod`.
 
-The repo is private, so `go` needs access. On a machine whose own SSH key can read it:
-
-    export GOPRIVATE=github.com/chienhalan5000-ecm/go-platform
-    git config --global url.ssh://git@github.com/chienhalan5000-ecm/go-platform.insteadOf https://github.com/chienhalan5000-ecm/go-platform
+The repo is public, so `go` needs no key and no setting.
 
 ## Release a version
 
@@ -54,33 +51,6 @@ The repo is private, so `go` needs access. On a machine whose own SSH key can re
 
 **Never move or reuse a tag.** `go.sum` of the services has the checksum of the code, so a moved tag stops their builds with
 `SECURITY ERROR`. A mistake gets a new number.
-
-## Give a new service access
-
-CI and the PC read this repo with one deploy key that can only read, and only this repo. The PC has it in
-`/opt/ecm/secrets/go_platform_key`. The key never goes onto another disk, into a log or into an image.
-
-1. On the VPS, with the names of all private modules that the service reads:
-
-       infra/tools/git/deploy-key.sh give <service> go-platform
-
-   It stores `GO_PLATFORM_KEY` in the repo of the service, for the runs of Actions and for those of Dependabot, which cannot see the
-   first one.
-
-2. In the workflows of the service, `ci.yml` and `security.yml`, hand it to the shared workflow. `go.yml` takes it from `v1.3.0` on:
-
-       secrets:
-         go_platform_key: ${{ secrets.GO_PLATFORM_KEY }}
-
-3. The Dockerfile and `test/run.sh` need it for `go mod download` only. See `modules/`, `Dockerfile` and `test/run.sh` in
-   `search`. In `infra/compose/services/<service>.yaml` the build gets the file on the PC as the secret `go_platform_key`.
-
-`gh secret set` drops the last line break of the key, and ssh then says `error in libcrypto`. The shared scan and `test/run.sh`
-put it back.
-
-**The key is known to somebody else:** delete it in the settings of this repo under "Deploy keys". Make a new one on the PC, add its
-public half there without write access, and repeat step 1 for every Go service. The organisation has to allow deploy keys
-(its settings, "Member privileges"); it does since 2026-12-30.
 
 ## Test
 
