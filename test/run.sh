@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the tests in containers; needs Docker only. The shared CI (go.yml in infra) calls the same commands:
 #   test/run.sh up            start PostgreSQL and the Go container
-#   test/run.sh exec <command>  run a command in the Go container; the shared checks of the CI use it: ../infra/ci/go/check.sh
+#   test/run.sh exec <command>  run a command in the Go container; the shared checks of the CI use it: ../ci/go/check.sh
 #   test/run.sh check         checks of this repo only, there are none
 #   test/run.sh go <args>     run the go command, for example: go test -race ./...
 #   test/run.sh down          remove everything that "up" created
@@ -16,7 +16,7 @@ exec)
   in_go "$@"
   ;;
 check)
-  echo "nothing here, the shared checks are all: ../infra/ci/go/check.sh"
+  echo "nothing here, the shared checks are all: ../ci/go/check.sh"
   ;;
 go) in_go "$@" ;;
 down) docker compose down --volumes ;;
