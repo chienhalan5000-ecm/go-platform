@@ -87,6 +87,6 @@ public half there without write access, and repeat step 1 for every Go service. 
 Docker is enough. The tests use a real PostgreSQL.
 
     test/run.sh up
-    ../infra/ci/go/check.sh             # format, vet, staticcheck, go.mod, known vulnerabilities: the file that CI runs
+    ../ci/go/check.sh             # format, vet, staticcheck, go.mod, known vulnerabilities: the file that CI runs
     test/run.sh go test -race ./...     # seconds
     test/run.sh down
